@@ -100,7 +100,7 @@ class PilotHost(SyntheticConnectorHost):
         return result
 
 
-def workflow(tmp_path, *, reference=False, bind=True, at=NOW):
+def workflow(tmp_path, *, reference=False, bind=True, at=NOW, resumed_account=None):
     host = PilotHost(at)
     host.preview_reference = reference
     store = ExecutionStore(tmp_path / "execution.sqlite3")
@@ -119,8 +119,9 @@ def workflow(tmp_path, *, reference=False, bind=True, at=NOW):
         {"results": [{"instrumentId": 1001, "symbol": "AAPL", "type": "Stocks"},
                      {"instrumentId": 1002, "symbol": "MSFT", "type": "Stocks"}],
          "pagination": {"hasNext": False}})
-    pre = account_at(at)
-    ledger = PilotLedger.create(tmp_path / "pilot.sqlite3", pre, catalog.legacy_breaches(pre), at)
+    pre = account_at(at) if resumed_account is None else resumed_account
+    if resumed_account is None:
+        PilotLedger.create(tmp_path / "pilot.sqlite3", pre, catalog.legacy_breaches(pre), at)
     config = ExecutionConfig("1.0", True, True, "etoro_demo_manual", Environment.DEMO,
         True, ("equity", "etf"), ("buy",), D(1))
     def make_operator():

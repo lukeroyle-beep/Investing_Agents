@@ -602,7 +602,8 @@ class PilotLedger:
             raise error
         return self.snapshot()
 
-    def reserve_and_claim(self, command_id, amount, expected_costs, account, now, *, intent_hash=None, instrument_id=None):
+    def reserve_and_claim(self, command_id, amount, expected_costs, account, now, *,
+                          intent_hash=None, instrument_id=None, pre_submit_mark_at=None):
         moment = _time(now)
         data = _account(account, self.expected_account_id, moment)
         amount, costs = _money(amount, "amount", nonnegative=True), _money(expected_costs, "expected_costs", nonnegative=True)
@@ -623,7 +624,19 @@ class PilotLedger:
             if any(s["london_day"] == day for s in (*state["submissions"], *state["external_openings"])):
                 raise PilotLedgerError("pilot_one_opening_submission_per_london_day")
             try:
-                self._mark(db, state, data, moment)
+                if pre_submit_mark_at is not None and state["_external_imports"]:
+                    # Manual admission just persisted this capture. Its start
+                    # precedes its own completion, so a second mark would look
+                    # like a regressing source. Require the exact latest mark
+                    # under the claim lock, after revalidating freshness above.
+                    latest = db.execute("SELECT kind,command_id,payload FROM events ORDER BY sequence DESC LIMIT 1").fetchone()
+                    if (latest[:2] != ("mark", None)
+                            or _time(json.loads(latest[2])["observed_at"]) != _time(pre_submit_mark_at)
+                            or not account.capture_completed_at <= _time(pre_submit_mark_at) <= moment
+                            or canonical_json(state["_account_checkpoint"]) != canonical_json(data)):
+                        raise PilotLedgerError("pilot_pre_submit_mark_capture_mismatch")
+                else:
+                    self._mark(db, state, data, moment)
             except PilotLedgerError as exc:
                 self._append(db, "hold", None, {"reason": str(exc), "observed_at": moment})
                 error = exc

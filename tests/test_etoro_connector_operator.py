@@ -13,7 +13,7 @@ from brokers.etoro.connector import ConnectorBindingStore, ConnectorEvidenceErro
 from execution.accounting import AccountValuation, HistoryCoverage, REQUIRED_EVENT_KINDS, evaluate_performance
 from execution.connector_operator import ConnectorDemoOperator
 from execution.coordinator import ExecutionConfig, ExecutionCoordinator
-from execution.domain import CommandState, Environment, OrderIntent, SizingMethod
+from execution.domain import CommandState, Environment, OrderIntent, SizingMethod, payload_hash
 from execution.instruments import BrokerInstrumentMapping, Instrument, InstrumentRegistry
 from execution.operator import OperatorEvidenceError, OperatorEvidenceStore
 from execution.store import ExecutionStore
@@ -189,6 +189,160 @@ def test_partial_cumulative_positions_are_not_staged_as_new_fill_events(tmp_path
     assert not receipt.broker_terminal and not receipt.staged_execution_ids
     with items[0].staged_fills_path.open() as f:
         assert list(csv.DictReader(f)) == []
+
+
+@pytest.mark.parametrize("principal", ["1", "9.99", "10.01", "10.000000000000000000000000000001"])
+def test_filled_lookup_requires_exact_approved_principal_without_substitution(tmp_path, principal):
+    items = workflow(tmp_path)
+    op, cmd, adapter, _, _, calls, _, lookup, *_ = items
+    approve(items)
+    submit(items)
+    lookup["asset"]["settlementType"] = "REAL"
+    lookup["status"]["name"] = "Filled"
+    lookup["positionExecutions"][0].update(investedAmountCurrency=principal,
+        marginAccountCurrency="10", initialExposureAccountCurrency="10")
+    with pytest.raises(ConnectorEvidenceError, match="full_execution_principal_mismatch"):
+        op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2))
+    assert not op.staged_fills_path.exists()
+    assert op.coordinator.store.get_command(cmd.command_id).state == CommandState.ACKNOWLEDGED
+    assert calls == {"place": 1, "lookup": 1}
+
+
+def test_uppercase_lookup_can_stage_two_positions_with_exact_combined_principal(tmp_path):
+    items = workflow(tmp_path)
+    approve(items)
+    submit(items)
+    lookup = items[7]
+    lookup["asset"]["settlementType"] = "REAL"
+    lookup["status"]["name"] = "Filled"
+    first = lookup["positionExecutions"][0]
+    first.update(investedAmountCurrency="6.00", remainingUnits="0.06")
+    first["openingData"]["units"] = "0.06"
+    second = deepcopy(first)
+    second.update(positionId=501, investedAmountCurrency="4", remainingUnits="0.04")
+    second["openingData"].update(units="0.04", fees="0")
+    lookup["positionExecutions"].append(second)
+    receipt = items[0].reconcile(items[1].command_id, adapter=items[2], now=NOW + timedelta(seconds=2))
+    assert receipt.staged_execution_ids == ("order:42:position:500:open", "order:42:position:501:open")
+    assert not receipt.economic_reconciliation_verified
+
+
+@pytest.mark.parametrize("evidence", [
+    {"outcome": "partiallyFilled"}, {"status": {"name": "PartiallyFilled"}}, {"status": {"id": 5}},
+])
+@pytest.mark.parametrize("terminal", [3, 4, 7, 8])
+def test_durable_partial_placement_cannot_be_erased_by_terminal_lookup(tmp_path, evidence, terminal):
+    items = workflow(tmp_path)
+    op, cmd, adapter, _, _, calls, placement, *_ = items
+    placement.update(evidence)
+    items[7]["status"]["id"] = terminal
+    if terminal != 3:
+        items[7]["positionExecutions"] = []
+    approve(items)
+    submit(items)
+    adapter.bindings = ConnectorBindingStore(tmp_path / "connector.sqlite3")
+    for seconds in (2, 3):
+        with pytest.raises(ConnectorEvidenceError, match="partial_placement"):
+            op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=seconds))
+    assert not op.staged_fills_path.exists()
+    assert calls == {"place": 1, "lookup": 2}
+
+
+@pytest.mark.parametrize("terminal", [3, 4, 7, 8])
+def test_partial_lookup_survives_restart_and_terminal_status(tmp_path, terminal):
+    items = workflow(tmp_path)
+    op, cmd, adapter, _, _, calls, _, lookup, *_ = items
+    approve(items)
+    submit(items)
+    lookup["status"]["id"] = 5
+    assert not op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2)).broker_terminal
+    adapter.bindings = ConnectorBindingStore(tmp_path / "connector.sqlite3")
+    lookup["status"]["id"] = terminal
+    if terminal != 3:
+        lookup["positionExecutions"] = []
+    with pytest.raises(ConnectorEvidenceError, match="partial_lookup"):
+        op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=3))
+    assert calls == {"place": 1, "lookup": 2}
+    with op.staged_fills_path.open() as f:
+        assert not list(csv.DictReader(f))
+
+
+@pytest.mark.parametrize("status", [None, {"id": None}, "invalid"])
+def test_placement_with_handle_and_missing_or_invalid_status_permits_lookup(tmp_path, status):
+    items = workflow(tmp_path)
+    op, cmd, adapter, _, _, calls, placement, *_ = items
+    placement.update(outcome="pending", status=status)
+    approve(items)
+    submit(items)
+    if status == "invalid":
+        with pytest.raises(ConnectorEvidenceError, match="placement_status_invalid"):
+            op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2))
+        assert not op.staged_fills_path.exists()
+    else:
+        assert op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2)).broker_terminal
+    assert calls == {"place": 1, "lookup": 1}
+
+
+@pytest.mark.parametrize("change", [{}, {"investedAmount": "9.99"}, {"units": "0.11"}, {"fees": "0.02"},
+                                    {"avgPrice": "101"}, {"taxes": "0.01"}, {"positionId": 501}])
+def test_detailed_placement_must_match_lookup_when_present(tmp_path, change):
+    items = workflow(tmp_path)
+    op, cmd, adapter, _, _, calls, placement, *_ = items
+    row = dict(positionId=500, investedAmount="10", units="0.1", fees="0.01", avgPrice="100", taxes="0")
+    placement.update(positions=[{**row, **change}])
+    approve(items)
+    submit(items)
+    if change:
+        with pytest.raises(ConnectorEvidenceError, match="placement_"):
+            op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2))
+        assert not op.staged_fills_path.exists()
+    else:
+        assert op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2)).broker_terminal
+    assert calls == {"place": 1, "lookup": 1}
+
+
+@pytest.mark.parametrize("name", ["PartiallyFilled", "Rejected", None])
+def test_filled_id_and_conflicting_name_cannot_stage(tmp_path, name):
+    items = workflow(tmp_path)
+    approve(items)
+    submit(items)
+    items[7]["status"]["name"] = name
+    with pytest.raises(ConnectorEvidenceError, match="status_name_conflict"):
+        items[0].reconcile(items[1].command_id, adapter=items[2], now=NOW + timedelta(seconds=2))
+    assert not items[0].staged_fills_path.exists()
+
+
+@pytest.mark.parametrize("settlement", ["Real", "CFD", "REAL "])
+def test_lookup_rejects_unrecognized_settlement_spellings(tmp_path, settlement):
+    items = workflow(tmp_path)
+    approve(items)
+    submit(items)
+    items[7]["asset"]["settlementType"] = settlement
+    with pytest.raises(ConnectorEvidenceError, match="lookup_approved_order_mismatch"):
+        items[0].reconcile(items[1].command_id, adapter=items[2], now=NOW + timedelta(seconds=2))
+    assert not items[0].staged_fills_path.exists()
+
+
+@pytest.mark.parametrize("change", ["hash", "cfd", "REAL", "boolean"])
+def test_uppercase_lookup_requires_independent_bound_real_long_one(tmp_path, monkeypatch, change):
+    items = workflow(tmp_path)
+    op, cmd, adapter, _, _, _, _, lookup, _, _, bound = items
+    approve(items)
+    submit(items)
+    lookup["asset"]["settlementType"] = "REAL"
+    config = bound["eligibility"]["eligibilities"][0]["leverageConfigs"][0]
+    if change == "hash":
+        bound["eligibility_hash"] = "invalid"
+    else:
+        if change == "boolean":
+            config["leverageValues"] = [True]
+        else:
+            config["settlementType"] = change
+        bound["eligibility_hash"] = payload_hash(bound["eligibility"])
+    monkeypatch.setattr(adapter.bindings, "read", lambda command_id: bound)
+    with pytest.raises(ConnectorEvidenceError, match="eligibility"):
+        op.reconcile(cmd.command_id, adapter=adapter, now=NOW + timedelta(seconds=2))
+    assert not op.staged_fills_path.exists()
 
 
 @pytest.mark.parametrize("field", ["fees", "taxes", "avgConversionRate"])

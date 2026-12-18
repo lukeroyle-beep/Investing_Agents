@@ -9,7 +9,7 @@ from scripts.run_demo_pilot import CLASSIFICATIONS, MANUAL_CATALOG_EXTENSIONS, V
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = r"""
-const {createDemoReadRelay} = require('./scripts/demo_mcp_reads.js');
+const {createDemoReadRelay, createDemoReconciliationRelay} = require('./scripts/demo_mcp_reads.js');
 const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const inbox = new WeakMap(), calls = [], writes = [], reports = [], boundaries = [];
 let sent, exact = true;
@@ -20,6 +20,7 @@ function read(args) {
     xRequestId: 'PRIVATE-' + calls.length, statusCode:200, bodyTruncated:false,
     isSuccess:true, body:'{"private":123.45678901234567890123456}', ...input.envelope
   } : {rateLimits:{primary:{usedPercent:4}}, private:'PRIVATE'};
+  if (args.path?.endsWith('orders:lookup') && input.lookupBody) data.body = input.lookupBody;
   sent = {content:[{type:'text', text:JSON.stringify(data)}], isError:false, ...input.reply};
   return sent;
 }
@@ -29,14 +30,23 @@ async function write(arg) {
   if (input.writeFailure) throw Error('PRIVATE');
   return input.cells.shift();
 }
-const relay = createDemoReadRelay({
+const api = {
   echoDisabled: !input.echo, executeRead:read, readUsage:read, write,
   clock: () => Date.parse("2026-12-18T12:00:00Z") + (input.times?.shift() ?? 0)
-}, inbox, input.cursor);
+};
 (async () => {
-  while (input.cells.length) {
+  let relay;
+  try {
+    relay = input.context ? createDemoReconciliationRelay(api, input.context)
+                          : createDemoReadRelay(api, inbox, input.cursor);
+  } catch (err) {
+    if (err.message !== "invalid_reconciliation_context") throw err;
+    reports.push({status:"held", reason:err.message});
+  }
+  while (relay && input.cells.length) {
     const result = await relay(input.cells.shift());
     reports.push(result);
+    if (input.replay) reports.push(await relay(input.cells.shift()));
     if (result.status !== 'paused') break;
     const entry = inbox.get(result);
     const event = result.boundary === 'place' ? entry() : entry;
@@ -209,3 +219,117 @@ def test_retained_handoff_blocks_continuation():
     result = run(prepare(1), request(2, path=ME), leavePending=True)
     assert not result["calls"] and not result["writes"]
     assert result["reports"][-1]["status"] == "held"
+
+
+LOOKUP = "/api/v2/trading/info/demo/orders:lookup"
+COMMAND = "00000000-0000-4000-8000-000000000007"
+REFERENCE = "00000000-0000-4000-8000-000000000008"
+CONTEXT = dict(sessionId=7, sequence=20, commandId=COMMAND, lookup={"orderId": "42"})
+ACK = dict(event="submitted_once", command_id=COMMAND, state="acknowledged")
+RECONCILED = dict(event="reconciled", command_id=COMMAND, pilot_pnl="-0.01",
+                  committed_capital="10.01", position_count=1)
+FILLED = dict(orderId=42, status={"id": 3}, positionExecutions=[{"private": "PRIVATE"}])
+
+
+def post_reads(query=None):
+    account = [request(i, path=path) for i, path in enumerate((ME, PORTFOLIO, PNL, PORTFOLIO, ME), 21)]
+    return [*account, request(26, path=LOOKUP, query=query if query is not None else CONTEXT["lookup"])]
+
+
+def worker_exit(event=RECONCILED, code=0):
+    return {"output": json.dumps(event) + "\n" if event else "", "exit_code": code}
+
+
+def finish(*cells, context=CONTEXT, lookup=FILLED, **options):
+    result = run(*cells, context=context, lookupBody=json.dumps(lookup), **options)
+    assert COMMAND not in json.dumps(result) and REFERENCE not in json.dumps(result)
+    return result
+
+
+@pytest.mark.parametrize("ack", ["split", "together", "absent"])
+def test_post_placement_requires_worker_reconciliation_and_zero_exit(ack):
+    reads = post_reads()
+    if ack == "split":
+        reads.insert(0, cell(ACK))
+    if ack == "together":
+        reads[0] = cell(cell(ACK)["output"] + reads[0]["output"])
+    result = finish(*reads, cell(RECONCILED), worker_exit(None), reads[0], replay=True)
+    assert result["calls"] == [ME, PORTFOLIO, PNL, PORTFOLIO, ME, LOOKUP]
+    assert result["reports"][0] == dict(status="complete", sessionId=7, readCalls=6, reconciled=True)
+    assert result["reports"][1]["status"] == "held"
+    assert sum(w[2] for w in result["writes"]) == 6
+
+
+def test_only_verified_reference_can_substitute_for_missing_order_id():
+    query = {"referenceId": REFERENCE}
+    ctx = {**CONTEXT, "lookup": query}
+    assert finish(*post_reads(query), worker_exit(), context=ctx,
+                  lookup={**FILLED, **query})["reports"][0]["status"] == "complete"
+    assert "referenceId" not in FILLED
+    assert finish(*post_reads(query), worker_exit(), context=ctx,
+                  lookup=FILLED)["reports"][0]["status"] == "complete"
+    assert finish(*post_reads(query), worker_exit(), context=ctx,
+                  lookup={**FILLED, "referenceId": COMMAND})["reports"][0]["status"] == "held"
+
+
+@pytest.mark.parametrize("changes", [
+    {"sessionId": None}, {"sequence": 0}, {"sequence": 33}, {"commandId": "PRIVATE"},
+    {"lookup": None}, {"lookup": {"orderId": 42}}, {"lookup": {"orderId": "042"}},
+    {"lookup": {"referenceId": COMMAND}}, {"lookup": {"referenceId": "PRIVATE"}},
+    {"lookup": {"orderId": "42", "referenceId": REFERENCE}}, {"token": "PRIVATE"},
+])
+def test_bad_reconciliation_context_makes_no_reads(changes):
+    result = finish(*post_reads(), context={**CONTEXT, **changes})
+    assert not result["calls"] and not result["writes"]
+    assert result["reports"][0]["reason"] == "invalid_reconciliation_context"
+
+
+@pytest.mark.parametrize("first", [
+    prepare(21), placement(21), request(21, "usage"), request(21, "etoro_execute_write", path=ME),
+    request(21, path=PORTFOLIO), request(21, path=ME, body="{}"), request(22, path=ME),
+    cell({"event":"awaiting_approval"}), cell({**ACK, "command_id": REFERENCE}),
+    cell({**ACK, "token":"PRIVATE"}), cell(cell(ACK)["output"] * 2),
+    cell(request(21, path=ME)["output"] * 2), cell('{"event":"PRIVATE","event":"reconciled"}\n'),
+    cell(request(21, path=ME)["output"].strip()), {**request(21, path=ME), "session_id": 8},
+    worker_exit(), worker_exit(None),
+])
+def test_post_reply_rejects_non_sequence_or_private_output(first):
+    result = finish(first)
+    assert not result["calls"] and not result["writes"] and result["reports"][0]["status"] == "held"
+
+
+@pytest.mark.parametrize("query", [{}, {"orderId": "43"}, {"referenceId": REFERENCE},
+                                   {"orderId": 42}, {"orderId": "42", "extra": "PRIVATE"}])
+def test_mismatched_lookup_never_reaches_broker(query):
+    result = finish(*post_reads(query), worker_exit())
+    assert len(result["calls"]) == 5 and LOOKUP not in result["calls"]
+    assert result["reports"][0]["status"] == "held"
+
+
+@pytest.mark.parametrize("lookup", [
+    {"status": {"id": 5}}, {"status": {"id": 7}}, {"positionExecutions": []},
+    {"orderId": 43}, {"orderId": None}, {"orderId": 2**55},
+])
+def test_no_success_from_partial_unfilled_or_mismatched_order(lookup):
+    result = finish(*post_reads(), worker_exit(), lookup={**FILLED, **lookup})
+    assert result["calls"].count(LOOKUP) == 1 and result["reports"][0]["status"] == "held"
+    assert len(result["writes"]) == (5 if "orderId" in lookup else 6)
+
+
+@pytest.mark.parametrize("end", [
+    worker_exit(code=2), worker_exit(None), worker_exit({**RECONCILED, "command_id":REFERENCE}),
+    worker_exit({**RECONCILED, "other":"PRIVATE"}), worker_exit({**RECONCILED, "position_count":True}),
+    worker_exit({"event":"stopped", "reason":"PRIVATE"}), worker_exit(ACK), request(27, path=ME),
+])
+def test_lookup_alone_cannot_report_success(end):
+    result = finish(*post_reads(), end)
+    assert result["reports"][0]["status"] == "held" and len(result["writes"]) == 6
+
+
+def test_reconciliation_never_retries_unavailable_or_uncertain_reply():
+    assert finish(*post_reads(), echo=True)["calls"] == []
+    for options, count in [({"writeFailure": True}, 1), ({"readFailure": True}, 0),
+                           ({"envelope": {"bodyTruncated": True}}, 0),
+                           ({"envelope": {"xRequestId": "PRIVATE"}}, 1)]:
+        result = finish(*post_reads(), **options)
+        assert result["reports"][0]["status"] == "held" and len(result["writes"]) == count

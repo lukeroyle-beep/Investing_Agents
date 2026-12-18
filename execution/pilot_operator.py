@@ -150,7 +150,7 @@ class DemoPilotOperator(ConnectorDemoOperator):
         if not now <= claimed_at < deadline:
             raise SubmissionBlockedError("pilot_evidence_expired_before_claim")
         self.ledger.reserve_and_claim(str(command_id), intent.sizing_value, reserve, account, claimed_at,
-            intent_hash=intent.intent_hash, instrument_id=bound["instrument_id"])
+            intent_hash=intent.intent_hash, instrument_id=bound["instrument_id"], pre_submit_mark_at=now)
         pending = self.coordinator.store.authorize_submission(command, intent, decision, approval,
             authorized_at=claimed_at, valid_until=deadline)
         result = self.coordinator.submit_pending_command(command=pending, intent=intent, adapter=adapter, now=claimed_at)

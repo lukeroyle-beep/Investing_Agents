@@ -96,10 +96,54 @@ The finite API worker performs its second quota read before the short-lived
 cost, account and quote captures and still rechecks quota at dispatch. Its
 last rate must be a distinct complete receipt with a non-regressing source
 time. Neither the fresh rate nor an identity read restarts an existing deadline.
-A timeout or late failure after a claim remains lookup-only. The read relay ends
-at placement. The trusted host still owns response delivery, independent order
-lookup and post-order account capture. Follow the [manual recovery procedure](demo_pilot_v1.md)
-or the [finite recovery procedure](finite_demo_v2.md) for the original path.
+A timeout or late failure after a claim remains lookup-only. Follow the
+[manual recovery procedure](demo_pilot_v1.md) or the
+[finite recovery procedure](finite_demo_v2.md) for the original path.
+
+## Manual post-placement checks
+
+The first relay stops at placement. After the trusted host delivers the
+placement reply exactly once to the original worker, pass its next cell to a
+new read-only relay. Use the same eToro connection and process. Keep the
+context private. Bind `sequence` to the consumed placement request and
+`commandId` to the exact approval event. Set `lookup` to the broker order ID as
+`{orderId: "42"}` (illustrative), or to `{referenceId: verifiedReference}` only
+when no order ID is available. Preserve decimal digits exactly. Never substitute
+a local command or request ID. A reference-only lookup relies on the authenticated
+response to that exact query. The broker may omit the reference in the reply.
+A conflicting echo fails the check. If delivery is uncertain or no broker handle is
+available, stop for separate recovery. Never send another order.
+
+```js
+const finish = createDemoReconciliationRelay(
+  {executeRead, write, echoDisabled: true}, {sessionId, sequence, commandId, lookup})
+const report = await finish(firstCellAfterReply)
+```
+
+This single-use relay accepts the optional acknowledgement, the post-order
+profile and portfolio/P&L/portfolio reads, a fresh identity check and one Demo
+order lookup matching the supplied handle. It reports completion only after
+the full-fill lookup, a matching reconciliation event from the worker and a
+successful process exit. Partial or pending outcomes, an interrupted worker
+and uncertain delivery remain on hold. This continuation cannot resume a
+restarted worker or handle a separate `--recover` invocation.
+
+For a previously imported account, the manual pilot records the refreshed
+pre-submit account once. Under the claim lock the Fill Agent compares the
+latest mark, its time and the complete capture with the one that passed
+admission. A capture can take several seconds. Comparing its start against
+its own completion would reject every such observation. Another observation
+cannot reuse this exception, even with the same balances.
+
+The broker's order status alone cannot establish the amount invested.
+For a full opening, sum the reported position principals exactly and check
+against the approved amount. A prior partial response or contradictory
+filled status blocks automatic reconciliation. Never substitute the order
+size, reserved funds, margin or an estimate from a rounded execution price.
+The pilot separately checks the full account, including principal, costs
+and the actual cash movement. Preserve any discrepancy for lookup and
+review. The [historical import](composite_demo_import.md) is specific to its
+reviewed evidence. It sets no default interpretation for a future fill.
 
 ## Learning boundary
 

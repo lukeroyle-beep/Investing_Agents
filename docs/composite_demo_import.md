@@ -78,8 +78,11 @@ This establishes no historical daily P&L or drawdown qualification.
 Historical application validates the account at its retained capture time. It
 does not refresh that account or weaken execution freshness checks. The kill
 switch remains engaged. New execution still needs current account, eligibility,
-cost, quote, session and usage evidence, and an exact approved finite mandate.
-Subsequent unexplained cash changes remain blocking.
+cost, quote, session and usage evidence. The finite worker requires its own
+approved finite mandate. The [manual MCP pilot](demo_pilot_v1.md) requires
+operator release of the switch and a new exact preview approval. Neither path
+inherits authority from a historical import. Subsequent unexplained cash
+changes remain blocking.
 
 After economic commit, a journal obligation blocks execution until the journal
 chain is independently read back and an append-only completion receipt is
