@@ -10,6 +10,7 @@ import pytest
 from agents.fill_agent.pilot_ledger import PilotLedger, PilotLedgerError
 from brokers.etoro.pilot_account import build_pilot_account
 from execution.domain import BrokerCommand, CommandState, OrderIntent, payload_hash
+from tests.test_demo_pilot_operator import approve, submit, workflow
 from tests.test_external_lifecycle import (
     D, NOW, apply, database_rows, fixture, recover,
 )
@@ -28,6 +29,67 @@ def capture_for(account, milliseconds):
     sources["last"]["response_received_at"] = completed.isoformat()
     return build_pilot_account(sources["profile"], sources["first"], sources["pnl"],
                                sources["last"], account.account_id, completed)
+
+
+def test_manual_submit_reuses_only_its_own_fresh_mark_after_import(fixture):
+    ledger, _, _, _, proof = fixture
+    # Match the reviewed holdings catalog in the synthetic connector workflow.
+    account = recapture(proof.account, proof.account.capture_completed_at,
+        positions=(replace(proof.account.positions[0], instrument_id=1002),))
+    recover(fixture, apply(fixture, replace(proof, account=account)))
+    at = NOW + timedelta(days=3)
+    prepared = capture_for(recapture(account, at - timedelta(seconds=1)), 200)
+    f = workflow(ledger.path.parent, at=at, resumed_account=prepared)
+    approve(f)
+    before = database_rows(ledger)
+    pre = capture_for(recapture(account, at), 250)
+    f.host.now = pre.capture_completed_at
+    assert submit(f, account=pre).state == CommandState.ACKNOWLEDGED
+    assert f.host.calls["place"] == 1
+    rows = database_rows(ledger)["events"][len(before["events"]):]
+    assert [row[1] for row in rows] == ["mark", "outcome"]
+    claim, = ledger.snapshot()["submissions"]
+    assert claim["pre_account"]["source_hash"] == pre.source_hash
+    fill = replace(execution("500", "10", "0.01", at + timedelta(seconds=1), instrument_id=1001),
+                   units=D("0.1"))
+    post = capture_for(post_capture(pre, fill, at + timedelta(seconds=2)), 300)
+    f.host.now = post.capture_completed_at
+    state = f.op.reconcile_pilot(f.command.command_id, adapter=f.adapter,
+        pre_account=pre, post_account=post, now=f.host.now)
+    assert state["committed_capital"] == D("22.38") and state["position_count"] == 2
+    assert not state["unresolved"] and not state["holds"]
+
+
+@pytest.mark.parametrize("change", ["direct", "time", "source", "later", "stale"])
+def test_manual_claim_cannot_reuse_another_or_stale_mark(fixture, change):
+    ledger, _, _, _, proof = fixture
+    recover(fixture, apply(fixture))
+    at = NOW + timedelta(days=3)
+    pre = capture_for(recapture(proof.account, at), 250)
+    marked_at = pre.capture_completed_at
+    ledger.refresh_marks(pre, marked_at)
+    now = marked_at + timedelta(seconds=2)
+    reason = "pre_submit_mark_capture_mismatch"
+    if change == "direct":
+        marked_at, reason = None, "source_precedes_external_checkpoint"
+    elif change == "time":
+        marked_at += timedelta(microseconds=1)
+    elif change == "source":
+        # Same account, economics and capture clocks, different source bytes.
+        sources = deepcopy(pre.raw_sources)
+        sources["last"]["request_started_at"] = (at + timedelta(milliseconds=1)).isoformat()
+        pre = build_pilot_account(sources["profile"], sources["first"], sources["pnl"],
+                                  sources["last"], pre.account_id, marked_at)
+    elif change == "later":
+        ledger.refresh_marks(recapture(pre, now), now)
+    elif change == "stale":
+        now, reason = at + timedelta(seconds=31), "stale_or_future"
+    before = database_rows(ledger)
+    with pytest.raises(ValueError, match=reason):
+        ledger.reserve_and_claim(COMMAND, D("10"), D("0.01"), pre, now, pre_submit_mark_at=marked_at)
+    after = database_rows(ledger)
+    assert not after["submissions"]
+    assert [row[1] for row in after["events"][len(before["events"]):]] == ([] if change == "stale" else ["hold"])
 
 
 def prepare(fixture, kind, milliseconds=100):

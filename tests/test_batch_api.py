@@ -16,12 +16,19 @@ from tests.test_pilot_reads import direct_receipt
 D = Decimal
 
 
+def final_rate(tmp_path, now, instrument_id, **fields):
+    row = {"instrumentId": instrument_id, "quoteType": "realtime", "date": now.isoformat(),
+           "bid": 99, "ask": 100, **fields}
+    return direct_receipt(tmp_path, **_rate_arguments(instrument_id), payload={"results": [row]},
+                          start=now, end=now)
+
+
 def workflow(tmp_path, *, received=NOW, source=NOW):
     old, command, intent, transport, clock = legacy_workflow(tmp_path)
     bindings = DirectBindingStore(tmp_path / "batch-bindings.sqlite3")
     adapter = BatchDemoAdapter(expected_account_id="123", client=old.client,
         bindings=bindings, clock=lambda: clock[0], pre_send_guard=lambda: None,
-        rate_reader=lambda instrument_id: D("100"))
+        rate_reader=lambda instrument_id: final_rate(tmp_path, clock[0], instrument_id))
     instrument = Instrument.create(internal_instrument_id=intent.internal_instrument_id,
         canonical_symbol="SYNBOND", exchange="NASDAQ", asset_type="etf", currency="USD", sector="fixed_income")
     spec = {"instrument_id": 1001, "symbol": "SYNBOND", "exchange": "NASDAQ", "asset_type": "etf",
@@ -209,6 +216,12 @@ def test_durable_hook_uses_final_clock_after_identity_not_response_time(tmp_path
     assert hook["quote_received_at"] == NOW.isoformat()
     assert D(hook["source_age_seconds"]) == D(2)
     assert D(hook["receipt_to_request_hook_seconds"]) == D(2)
+    assert hook["final_rate_request_started_at"] == hook["request_hook_at"]
+    assert hook["final_quote_source_at"] == hook["final_quote_received_at"] == hook["request_hook_at"]
+    assert D(hook["final_ask"]) == 100
+    assert len(hook["final_rate_body_sha256"]) == 64
+    assert hook["final_rate_request_id"] != adapter.bindings.read(command.command_id)[
+        "evidence"]["market_state"]["rate_receipt"]["request_id"]
     assert hook["clock_observation"] == "local_pre_transport_hook"
     assert hook["broker_receipt_observed"] is False
     reopened = BatchDemoAdapter(expected_account_id="123", client=adapter.client,
@@ -232,7 +245,7 @@ def test_durable_hook_survives_unknown_transport_and_is_not_replaced_on_retry(tm
 @pytest.mark.parametrize("ask", [D("100"), D("100.50"), D("99.50")])
 def test_last_rate_within_band_sends(tmp_path, ask):
     adapter, command, intent, transport, _ = workflow(tmp_path)
-    adapter.rate_reader = lambda instrument_id: ask
+    adapter.rate_reader = lambda instrument_id: final_rate(tmp_path, NOW, instrument_id, ask=ask)
     assert adapter.reapproval_price_band == D("0.005")
     assert adapter.submit_order(intent, command).accepted_for_processing
     assert len(transport.posts) == 1
@@ -243,7 +256,7 @@ def test_rate_read_cannot_outlive_quote_source_or_handoff_deadlines(tmp_path):
 
     def slow_same_ask(instrument_id):
         clock[0] += timedelta(seconds=2)
-        return D("100")
+        return final_rate(tmp_path, clock[0], instrument_id)
 
     adapter.rate_reader = slow_same_ask
     result = adapter.submit_order(intent, command)
@@ -251,13 +264,64 @@ def test_rate_read_cannot_outlive_quote_source_or_handoff_deadlines(tmp_path):
     assert transport.posts == []
 
 
+def test_final_receipt_validation_time_counts_against_original_handoff(tmp_path, monkeypatch):
+    from brokers.etoro import batch_api
+    adapter, command, intent, transport, clock = workflow(tmp_path)
+    validate = batch_api.validate_market_evidence
+
+    def slow_validation(**kwargs):
+        validate(**kwargs)
+        if kwargs["quote"].ask == D("100.01"):
+            clock[0] += timedelta(seconds=6)
+
+    monkeypatch.setattr(batch_api, "validate_market_evidence", slow_validation)
+    adapter.rate_reader = lambda instrument_id: final_rate(tmp_path, NOW, instrument_id, ask=D("100.01"))
+    assert adapter.submit_order(intent, command).ambiguous
+    assert clock[0] == NOW + timedelta(seconds=6)
+    assert not transport.posts and not request_hooks(adapter, command)
+
+
 @pytest.mark.parametrize("ask", [D("100.51"), D("99.49")])
 def test_last_rate_outside_band_does_not_post(tmp_path, ask):
     adapter, command, intent, transport, _ = workflow(tmp_path)
-    adapter.rate_reader = lambda instrument_id: ask
+    adapter.rate_reader = lambda instrument_id: final_rate(tmp_path, NOW, instrument_id, ask=ask)
     result = adapter.submit_order(intent, command)
     assert result.ambiguous and not result.accepted_for_processing
     assert transport.posts == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"date": None}, {"date": (NOW - timedelta(seconds=31)).isoformat()},
+    {"date": (NOW - timedelta(milliseconds=1)).isoformat()},
+    {"date": (NOW + timedelta(microseconds=1)).isoformat()},
+    {"instrumentId": 1002}, {"currency": "GBP"}, {"quoteType": "delayed"},
+    {"bid": 101}, {"ask": "100"},
+])
+def test_final_rate_requires_current_exact_broker_quote(tmp_path, fields):
+    adapter, command, intent, transport, _ = workflow(tmp_path)
+    adapter.rate_reader = lambda instrument_id: final_rate(tmp_path, NOW, instrument_id, **fields)
+    assert adapter.submit_order(intent, command).ambiguous
+    assert not transport.posts and not request_hooks(adapter, command)
+
+
+@pytest.mark.parametrize("change", ["scalar", "earlier_request", "same_request", "body_changed", "wrong_query"])
+def test_final_rate_requires_new_intact_direct_receipt(tmp_path, change):
+    adapter, command, intent, transport, _ = workflow(tmp_path)
+    original = adapter.bindings.read(command.command_id)["evidence"]["market_state"]["rate_receipt"]
+    receipt = final_rate(tmp_path, NOW, 1001)
+    if change == "scalar":
+        receipt = D("100")
+    elif change == "earlier_request":
+        receipt["request_started_at"] = (NOW - timedelta(milliseconds=1)).isoformat()
+    elif change == "same_request":
+        receipt = original
+    elif change == "wrong_query":
+        receipt = final_rate(tmp_path, NOW, 1002, instrumentId=1001)
+    else:
+        receipt["result"]["body"] += " "
+    adapter.rate_reader = lambda instrument_id: receipt
+    assert adapter.submit_order(intent, command).ambiguous
+    assert not transport.posts and not request_hooks(adapter, command)
 
 
 def test_failed_handoff_has_no_successful_hook_or_send(tmp_path):

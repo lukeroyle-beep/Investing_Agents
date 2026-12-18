@@ -119,7 +119,7 @@ def price_move_exceeds_band(preview_ask, new_ask, band):
     limit = number(band, "reapproval_price_band")
     if preview <= 0 or fresh <= 0 or not limit.is_finite() or limit < 0:
         raise PilotPolicyError("reapproval_price_band_unusable")
-    return (fresh - preview).copy_abs() > multiply(preview, limit)
+    return subtract(fresh, preview).copy_abs() > multiply(preview, limit)
 
 
 def preview_costs(preview):

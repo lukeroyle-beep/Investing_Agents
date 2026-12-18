@@ -16,6 +16,7 @@ from typing import Callable, Mapping
 from uuid import UUID
 
 from brokers.base import BrokerExecution, BrokerReconciliationResult, BrokerSubmissionResult
+from brokers.etoro.account_evidence import _exact_sum
 from brokers.etoro.schemas import EtoroSchemaError, _pnl_timestamp
 from execution.domain import (
     Environment, OrderSide, OrderType, SizingMethod, _aware_utc, canonical_decimal,
@@ -173,6 +174,8 @@ class ConnectorBindingStore:
             except sqlite3.IntegrityError as exc:
                 raise ConnectorEvidenceError("connector_already_dispatched_lookup_only") from exc
 
+        return instant(authorization["valid_until"], "valid_until")
+
     def authorize(self, command_id, value):
         encoded, digest = canonical_json(value), payload_hash(value)
         with closing(self._connect()) as db, db:
@@ -208,11 +211,12 @@ class EtoroConnectorAdapter:
 
     def __init__(self, *, bindings: ConnectorBindingStore, expected_account_id: str,
                  prepare_trade: Callable, place_trade: Callable, lookup_order: Callable,
-                 get_profile: Callable, clock: Callable[[], datetime]):
+                 get_profile: Callable, clock: Callable[[], datetime], before_place: Callable | None = None):
         self.bindings = bindings
         self.expected_account_id = positive_id(expected_account_id, "expected_account_id")
         self.prepare_trade, self.place_trade, self.lookup_order = prepare_trade, place_trade, lookup_order
         self.get_profile = get_profile
+        self.before_place = before_place
         self.clock = clock
         self._tokens = {}
         self._preview_identity = None
@@ -250,6 +254,28 @@ class EtoroConnectorAdapter:
                 or intent.currency != "USD" or intent.target_leverage != 1):
             raise ConnectorEvidenceError("connector_requires_demo_usd_fixed_notional_long_one_market_order")
 
+    @staticmethod
+    def _real_long_one(eligible, instrument_id, symbol):
+        entries = eligible.get("eligibilities", [])
+        if (str(eligible.get("currency")).upper() != "USD" or len(entries) != 1
+                or eligible.get("notFoundInstrumentIds") != [] or eligible.get("notFoundSymbols") != []):
+            raise ConnectorEvidenceError("complete_exact_eligibility_required")
+        configuration = entries[0]
+        matches = [x for x in configuration.get("leverageConfigs", [])
+                   if x.get("direction") == "long" and 1 in x.get("leverageValues", [])]
+        # prepare_trade has no settlement argument. An unambiguous real-long-1
+        # configuration is required, so the bridge cannot select an x1 CFD.
+        if (len(matches) != 1 or matches[0].get("settlementType") != "real"
+                or any(isinstance(value, bool) for value in matches[0]["leverageValues"])
+                or matches[0].get("isPotential") is not False
+                or configuration.get("allowOpenPosition") is not True
+                or positive_id(configuration.get("instrumentId"), "instrument_id") != str(instrument_id)
+                or configuration.get("symbol") != symbol
+                or configuration.get("allowedOrderQuantityType") not in {"all", "amountOnly"}
+                or configuration.get("tradeUnitType") != "units"):
+            raise ConnectorEvidenceError("unambiguous_real_long_one_eligibility_required")
+        return configuration, matches[0]
+
     def bind_preview(self, command, *, intent, instrument_id, preview, eligibility, now):
         self._scope(intent)
         identity = self._preview_identity or self.verify_demo_identity()
@@ -277,24 +303,8 @@ class EtoroConnectorAdapter:
         if number(quote.get("ask"), "ask") < number(quote.get("bid"), "bid") or number(quote.get("bid"), "bid") <= 0:
             raise ConnectorEvidenceError("preview_quote_invalid")
         eligible = response_object(eligibility)
-        entries = eligible.get("eligibilities", [])
-        if (str(eligible.get("currency")).upper() != "USD" or len(entries) != 1
-                or eligible.get("notFoundInstrumentIds") != [] or eligible.get("notFoundSymbols") != []):
-            raise ConnectorEvidenceError("complete_exact_eligibility_required")
-        configuration = entries[0]
-        matches = [x for x in configuration.get("leverageConfigs", [])
-                   if x.get("direction") == "long" and 1 in x.get("leverageValues", [])]
-        # prepare_trade has no settlement argument. An unambiguous real-long-1
-        # configuration is required, so the bridge cannot select an x1 CFD.
-        if (len(matches) != 1 or matches[0].get("settlementType") != "real"
-                or matches[0].get("isPotential") is not False
-                or configuration.get("allowOpenPosition") is not True
-                or positive_id(configuration.get("instrumentId"), "instrument_id") != str(instrument_id)
-                or configuration.get("symbol") != market.get("symbol")
-                or configuration.get("allowedOrderQuantityType") not in {"all", "amountOnly"}
-                or configuration.get("tradeUnitType") != "units"):
-            raise ConnectorEvidenceError("unambiguous_real_long_one_eligibility_required")
-        minimum = max(number(matches[0].get("minPositionAmount"), "minimum_amount"),
+        configuration, match = self._real_long_one(eligible, instrument_id, market.get("symbol"))
+        minimum = max(number(match.get("minPositionAmount"), "minimum_amount"),
                       number(configuration.get("minPositionExposure"), "minimum_exposure"))
         estimated_units = number(confirmation.get("estimatedUnits"), "estimated_units")
         if (intent.sizing_value < minimum or estimated_units <= 0
@@ -350,14 +360,22 @@ class EtoroConnectorAdapter:
         # The identity read may have consumed the remaining source/approval TTL.
         now = self.clock()
         self.validate_binding(command, intent, now)
-        self.bindings.claim(command.command_id, now)
+        deadline = self.bindings.claim(command.command_id, now)
         token = self._tokens.pop(str(command.command_id))
+        # The durable SQLite claim itself may have waited on a lock or disk.
+        # This local callback time says nothing about remote receipt or fill.
+        if self.before_place is not None:
+            self.before_place(deadline)
+        handoff = _aware_utc(self.clock(), "handoff")
+        if not now <= handoff < deadline:
+            raise ConnectorEvidenceError("dispatch_authorization_expired_after_claim_lookup_only")
         try:
             response = response_object(self.place_trade({"token": token}))
         except Exception:
-            self.bindings.append(command.command_id, {"outcome": "unknown", "reason": "placement_response_unavailable"})
+            self.bindings.append(command.command_id, {"outcome": "unknown", "reason": "placement_response_unavailable",
+                "local_handoff_at": handoff})
             raise ConnectorEvidenceError("placement_response_unavailable_lookup_only") from None
-        self.bindings.append(command.command_id, {"placement_response": response})
+        self.bindings.append(command.command_id, {"placement_response": response, "local_handoff_at": handoff})
         order_id, reference = self._placement_handles(response)
         outcome = response.get("outcome")
         ambiguous = (outcome not in {"executed", "partiallyFilled", "pending", "rejected", "cancelled", "expired"}
@@ -373,14 +391,55 @@ class EtoroConnectorAdapter:
         order_id = positive_id(response["orderId"], "order_id") if response.get("orderId") is not None else None
         return order_id, reference_id(response.get("referenceId"))
 
+    @staticmethod
+    def _check_terminal_evidence(placements, executions):
+        """Reject a terminal interpretation that contradicts a prior fill."""
+        by_position = {e.broker_position_id: e for e in executions}
+        for response in placements:
+            status = response.get("status")
+            # An uncertain placement can have a handle without a status.
+            # Check this only after performing the independent lookup.
+            if status is None:
+                status = {}
+            if not isinstance(status, Mapping):
+                raise ConnectorEvidenceError("placement_status_invalid")
+            if (response.get("outcome") == "partiallyFilled"
+                    or status.get("name") in ("PartiallyFilled", "CanceledPartiallyFilled", "RejectedPartiallyFilled")
+                    or (status.get("id") is not None and positive_id(status["id"], "placement_status") in ("5", "9", "10"))):
+                raise ConnectorEvidenceError("partial_placement_requires_manual_reconciliation")
+            positions = response.get("positions")
+            if positions is None or positions == []:
+                continue
+            if not isinstance(positions, list) or not all(isinstance(row, Mapping) for row in positions):
+                raise ConnectorEvidenceError("placement_positions_invalid")
+            seen = set()
+            for row in positions:
+                pid = positive_id(row.get("positionId"), "placement_position")
+                if pid in seen or pid not in by_position:
+                    raise ConnectorEvidenceError("placement_position_mismatch")
+                seen.add(pid)
+                execution = by_position[pid]
+                for key, value in (("investedAmount", execution.executed_amount), ("units", execution.units),
+                                   ("avgPrice", execution.price), ("fees", execution.fees), ("taxes", execution.taxes)):
+                    if key in row and number(row[key], key) != value:
+                        raise ConnectorEvidenceError("placement_economics_mismatch")
+            if seen != set(by_position):
+                raise ConnectorEvidenceError("placement_position_mismatch")
+
     def reconcile_command(self, command):
         bound = self.bindings.read(command.command_id)
         order_id = positive_id(command.broker_order_id, "order_id") if command.broker_order_id else None
         reference = reference_id(command.broker_reference_id or bound.get("reference_id"))
+        placements = []
+        previous_partial = False
         for outcome in self.bindings.outcomes(command.command_id):
+            if "partial_lookup" in outcome:
+                previous_partial = True
             if "placement_response" not in outcome:
                 continue
-            found_order, found_reference = self._placement_handles(outcome["placement_response"])
+            placement = outcome["placement_response"]
+            found_order, found_reference = self._placement_handles(placement)
+            placements.append(placement)
             if ((order_id and found_order and order_id != found_order)
                     or (reference and found_reference and reference != found_reference)):
                 raise ConnectorEvidenceError("conflicting_durable_broker_recovery_identity")
@@ -397,19 +456,29 @@ class EtoroConnectorAdapter:
                 or (order_id and actual_order != str(order_id))
                 or raw.get("action") != "open" or raw.get("transaction") != "buy" or raw.get("type") != "mkt"
                 or positive_id(asset.get("instrumentId"), "instrument_id") != str(bound["instrument_id"])
-                or asset.get("side") != "long" or asset.get("settlementType") != "real"
+                or asset.get("side") != "long" or asset.get("settlementType") not in ("real", "REAL")
                 or number(asset.get("leverage"), "leverage") != 1 or str(asset.get("currency")).upper() != "USD"
                 or str(raw.get("orderCurrency")).upper() != "USD"
                 or number(raw.get("requestedAmount"), "requested_amount") != number(bound["amount"], "amount")
                 or raw.get("requestedUnits") is not None or raw.get("requestedContracts") is not None):
             raise ConnectorEvidenceError("lookup_approved_order_mismatch")
+        if asset["settlementType"] == "REAL":
+            # Only lookup spelling varies. Independent preview eligibility must
+            # still prove the original, unambiguous real long at leverage one.
+            eligible = bound.get("eligibility")
+            if not isinstance(eligible, Mapping) or payload_hash(eligible) != bound.get("eligibility_hash"):
+                raise ConnectorEvidenceError("bound_eligibility_missing_or_corrupt")
+            self._real_long_one(eligible, bound["instrument_id"], bound["confirmation"]["market"].get("symbol"))
         status = int(positive_id(raw.get("status", {}).get("id"), "status_id"))
+        if status == 3 and raw["status"].get("name", "Filled") != "Filled":
+            raise ConnectorEvidenceError("lookup_filled_status_name_conflict")
         positions = raw.get("positionExecutions")
         if not isinstance(positions, list):
             raise ConnectorEvidenceError("lookup_execution_coverage_unknown")
         # The broker describes openingData as aggregate average-price data,
         # not individually identified fill events. Stage only a final full fill.
         if status in {5, 9, 10} or (positions and status != 3):
+            self.bindings.append(command.command_id, {"partial_lookup": _sanitized(raw)})
             return BrokerReconciliationResult(command.command_id, False, "unknown", actual_order, None,
                 (("reason", "partial_cumulative_execution_requires_reconciliation"),), ())
         states = {1: "acknowledged", 2: "acknowledged", 3: "filled", 4: "rejected",
@@ -453,6 +522,14 @@ class EtoroConnectorAdapter:
                 executed_amount=economic_decimal(principal), executed_at_source=execution_source))
         if len({x.broker_execution_id for x in executions}) != len(executions):
             raise ConnectorEvidenceError("duplicate_position_execution")
+        if status in {3, 4, 7, 8}:
+            if previous_partial:
+                raise ConnectorEvidenceError("partial_lookup_requires_manual_reconciliation")
+            self._check_terminal_evidence(placements, executions)
+        # A terminal status does not prove the approved USD amount was filled.
+        # Never substitute margin, rounded prices or the requested amount.
+        if status == 3 and _exact_sum(x.executed_amount for x in executions) != number(bound["amount"], "amount"):
+            raise ConnectorEvidenceError("full_execution_principal_mismatch")
         self.bindings.append(command.command_id, {"lookup": _sanitized(raw), "orderId": actual_order,
                                                 "referenceId": reference})
         return BrokerReconciliationResult(command.command_id, status in {3, 4, 7, 8}, states[status],
