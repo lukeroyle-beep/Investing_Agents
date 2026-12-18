@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from brokers.etoro.connector import instant, number, response_object, _sanitized
+from brokers.etoro.mcp_rates import instrument_quote
 from execution.connector_operator import ConnectorDemoOperator
 from execution.domain import CommandState, Environment, RiskCheck, RiskDecision, RiskOutcome, canonical_json, payload_hash
 from execution.pilot_policy import (
@@ -107,9 +108,18 @@ class DemoPilotOperator(ConnectorDemoOperator):
             instrument_id=bound["instrument_id"], amount=intent.sizing_value, expected_costs=reserve, now=now)
         if not check["eligible"]:
             raise SubmissionBlockedError("refreshed_pilot_policy_rejected")
+        try:
+            parsed, evidence = instrument_quote(market_state.get("rate_receipt"), bound["instrument_id"],
+                intent.internal_instrument_id, now)
+        except ValueError as exc:
+            raise SubmissionBlockedError("fresh_open_tradable_realtime_market_required") from exc
+        if quote != parsed or any(k not in market_state or market_state[k] != v for k, v in evidence.items()):
+            raise SubmissionBlockedError("fresh_open_tradable_realtime_market_required")
+        received = instant(market_state.get("quote_received_at"), "quote_received_at")
         if (quote.internal_instrument_id != intent.internal_instrument_id
+                or not quote.observed_at <= received <= now or now - received >= timedelta(seconds=5)
                 or market_state.get("instrument_id") != bound["instrument_id"]
-                or market_state.get("quote_type") != "realtime" or market_state.get("quote_id") != quote.quote_id
+                or market_state.get("quote_id") != quote.quote_id
                 or not all(market_state.get(x) is True for x in
                     ("isCurrentlyTradable","isExchangeOpen","isActiveInPlatform","isBuyEnabled"))
                 or market_state.get("isDelisted") is not False or not quote.regular_session_open
@@ -122,7 +132,8 @@ class DemoPilotOperator(ConnectorDemoOperator):
         # Bound all freshness clocks; the adapter rechecks after its identity read.
         next_day = (now.astimezone(ZoneInfo("Europe/London"))+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
         deadline = min(next_day, intent.expires_at, approval.expires_at, instant(bound["expires_at"], "preview_expiry"),
-            account.deadline, quote.observed_at+timedelta(seconds=30),
+            account.deadline - timedelta(seconds=15), quote.observed_at+timedelta(seconds=30),
+            received+timedelta(seconds=5),
             instant(market_state["received_at"], "market_time")+timedelta(seconds=15),
             usage.observed_at+timedelta(seconds=MAX_USAGE_AGE_SECONDS))
         if deadline <= now:
@@ -135,11 +146,14 @@ class DemoPilotOperator(ConnectorDemoOperator):
             "risk_decision_id":str(decision.decision_id), "quote_id":quote.quote_id})
         # Account/day claim precedes the existing per-command claim. Any crash
         # between them leaves a conservative durable recovery obligation.
-        self.ledger.reserve_and_claim(str(command_id), intent.sizing_value, reserve, account, now,
+        claimed_at = adapter.clock()
+        if not now <= claimed_at < deadline:
+            raise SubmissionBlockedError("pilot_evidence_expired_before_claim")
+        self.ledger.reserve_and_claim(str(command_id), intent.sizing_value, reserve, account, claimed_at,
             intent_hash=intent.intent_hash, instrument_id=bound["instrument_id"])
         pending = self.coordinator.store.authorize_submission(command, intent, decision, approval,
-            authorized_at=now, valid_until=deadline)
-        result = self.coordinator.submit_pending_command(command=pending, intent=intent, adapter=adapter, now=now)
+            authorized_at=claimed_at, valid_until=deadline)
+        result = self.coordinator.submit_pending_command(command=pending, intent=intent, adapter=adapter, now=claimed_at)
         self.ledger.record_outcome(str(command_id), {"state":str(result.state),
             "order_id":result.broker_order_id, "reference_id":result.broker_reference_id})
         return result

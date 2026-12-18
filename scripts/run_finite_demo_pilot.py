@@ -19,13 +19,13 @@ sys.path.insert(0, str(ROOT))
 
 from agents.fill_agent.composite_import import _journal as _validated_original_journal
 from brokers.etoro.autonomous_api import DirectBindingStore, DirectDemoClient, build_order_payload
-from brokers.etoro.batch_api import BatchDemoAdapter, ask_from_rate_body
-from brokers.etoro.batch_reads import DirectBatchReads
+from brokers.etoro.batch_api import BatchDemoAdapter
+from brokers.etoro.batch_reads import DirectBatchReads, RATE_PATH
 from brokers.etoro.connector import instant, response_object
 from brokers.etoro.pilot_account import build_pilot_account
 from execution.batch_assessment import assess_batch_order
 from execution.coordinator import ExecutionConfig, ExecutionCoordinator
-from execution.domain import Environment, OrderIntent, canonical_json
+from execution.domain import CommandState, Environment, OrderIntent, canonical_json
 from execution.finite_demo_mandate import FiniteDemoMandate
 from execution.finite_demo_operator import FiniteDemoOperator
 from execution.instruments import BrokerInstrumentMapping, Instrument, InstrumentRegistry
@@ -165,13 +165,12 @@ def locked_cycle(args, root, ledger):
         if usage.validate_for_submission(now()):
             raise ValueError("finite_usage_evidence_expired_before_dispatch")
 
-    def read_last_ask(instrument_id):
-        receipt = reader.read("/api/v2/market-data/rates", query={"instrumentIds": str(int(instrument_id))})
-        return ask_from_rate_body(receipt["result"]["body"], instrument_id)
+    def read_last_rate(instrument_id):
+        return reader.read(RATE_PATH, query={"instrumentIds": str(instrument_id)})
 
     adapter = BatchDemoAdapter(expected_account_id=expected, client=client,
         bindings=DirectBindingStore(root / "direct-api.sqlite3"), clock=now, pre_send_guard=final_guard,
-        rate_reader=read_last_ask)
+        rate_reader=read_last_rate)
     adapter.verify_demo_identity()
     metadata = reader.read("/api/v2/market-data/instruments", query={
         "instrumentsIds": ",".join(str(row["instrument_id"]) for row in classifications)})
@@ -196,12 +195,16 @@ def locked_cycle(args, root, ledger):
     instrument = registered_instrument(store, registry, spec, metadata)
     # Market/session eligibility is checked before cost/account preparation.
     reader.market(instrument, spec)
+    # The host can take seconds to reply. Finish this second, fresh quota
+    # request before starting the shorter cost, account and quote windows.
+    usage = usage_evidence(usage_host, mandate)
+    if usage.validate_for_submission(now()):
+        raise ValueError("finite_usage_recovery_reserve_stop")
     payload = build_order_payload(spec["instrument_id"], args.amount)
     eligibility = reader.read("/api/v2/trading/info/demo/eligibility", body=json.dumps({
         "instrumentIds": [spec["instrument_id"]], "currency": "USD"}))
     costs = reader.read("/api/v2/trading/info/demo/costs", body=payload)
     pre = account(reader, expected)
-    usage = usage_evidence(usage_host, mandate)
     if usage.validate_for_submission(now()):
         raise ValueError("finite_usage_recovery_reserve_stop")
     quote, market = reader.market(instrument, spec)
@@ -218,7 +221,10 @@ def locked_cycle(args, root, ledger):
     submitted = workflow.submit_under_mandate(command.command_id, adapter=adapter, mandate=mandate,
         account=pre, quote=quote, assessment=assessment, market_state=market, kill_switch=switch,
         now=now(), usage=usage)
-    emit({"event": "submitted_once", "command_id": str(command.command_id), "state": str(submitted.state)})
+    # A local guard can leave a durable claim in UNKNOWN without a POST.
+    # Continue independent lookup in either case, never repeat the send.
+    if submitted.state == CommandState.ACKNOWLEDGED:
+        emit({"event": "submitted_once", "command_id": str(command.command_id), "state": str(submitted.state)})
     post = account(reader, expected)
     snapshot = workflow.reconcile_finite(command.command_id, adapter=adapter,
         pre_account=pre, post_account=post, now=now())

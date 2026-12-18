@@ -27,6 +27,7 @@ from risk.kill_switch import KillSwitch, RESET_ACKNOWLEDGEMENT
 from risk.pretrade import RiskLimits
 from shared.paths import RISK_CONFIG_PATH
 from tests.test_autonomous_api import SyntheticTransport, KEYS, full_lookup, raw
+from tests.test_batch_api import final_rate
 from tests.test_batch_assessment import batch_inputs, NOW
 from tests.test_batch_reads import MarketTransport
 from tests.test_demo_pilot_operator import account_at
@@ -118,7 +119,8 @@ def workflow(tmp_path, *, max_submissions=3, max_per_day=3, acknowledge_unreport
     client = DirectDemoClient(credentials=KEYS, receipt_dir=tmp_path / "wire", transport=transport, clock=lambda: clock[0])
     bindings = DirectBindingStore(tmp_path / "direct.sqlite3")
     adapter = BatchDemoAdapter(expected_account_id="123", client=client, bindings=bindings,
-        clock=lambda: clock[0], pre_send_guard=lambda: None, rate_reader=lambda instrument_id: D("100"))
+        clock=lambda: clock[0], pre_send_guard=lambda: None,
+        rate_reader=lambda instrument_id: final_rate(tmp_path, clock[0], instrument_id))
     return SimpleNamespace(**locals())
 
 
@@ -193,7 +195,7 @@ def finish(p, previous=(), *, amount="10", status=3):
 
 def test_last_rate_on_the_band_sends_once(tmp_path):
     f = workflow(tmp_path)
-    f.adapter.rate_reader = lambda instrument_id: D("100.50")
+    f.adapter.rate_reader = lambda instrument_id: final_rate(tmp_path, f.clock[0], instrument_id, ask=D("100.50"))
     prepared = prepare(f)
     assert submit(prepared).state == CommandState.ACKNOWLEDGED
     assert len(f.transport.posts) == 1
@@ -201,11 +203,29 @@ def test_last_rate_on_the_band_sends_once(tmp_path):
 
 def test_last_rate_outside_band_does_not_post(tmp_path):
     f = workflow(tmp_path)
-    f.adapter.rate_reader = lambda instrument_id: D("100.51")
+    f.adapter.rate_reader = lambda instrument_id: final_rate(tmp_path, f.clock[0], instrument_id, ask=D("100.51"))
     prepared = prepare(f)
     result = submit(prepared)
     assert f.transport.posts == []
     assert result.state == CommandState.UNKNOWN
+
+
+@pytest.mark.parametrize("seconds", [5, -1])
+def test_elapsed_handoff_or_clock_reversal_before_reservation_never_consumes_attempt(tmp_path, monkeypatch, seconds):
+    from risk.submission_gate import SubmissionBlockedError
+    f = workflow(tmp_path)
+    prepared = prepare(f)
+    authorize = f.adapter.bindings.authorize
+
+    def delayed_authorization(*args):
+        authorize(*args)
+        f.clock[0] += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(f.adapter.bindings, "authorize", delayed_authorization)
+    with pytest.raises(SubmissionBlockedError, match="before_claim"):
+        submit(prepared)
+    assert not f.ledger.snapshot()["submissions"]
+    assert not f.transport.calls
 
 
 def test_two_distinct_instruments_one_mandate_no_per_order_confirmation(tmp_path):

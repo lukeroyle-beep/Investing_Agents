@@ -173,6 +173,8 @@ class ConnectorBindingStore:
             except sqlite3.IntegrityError as exc:
                 raise ConnectorEvidenceError("connector_already_dispatched_lookup_only") from exc
 
+        return instant(authorization["valid_until"], "valid_until")
+
     def authorize(self, command_id, value):
         encoded, digest = canonical_json(value), payload_hash(value)
         with closing(self._connect()) as db, db:
@@ -208,11 +210,12 @@ class EtoroConnectorAdapter:
 
     def __init__(self, *, bindings: ConnectorBindingStore, expected_account_id: str,
                  prepare_trade: Callable, place_trade: Callable, lookup_order: Callable,
-                 get_profile: Callable, clock: Callable[[], datetime]):
+                 get_profile: Callable, clock: Callable[[], datetime], before_place: Callable | None = None):
         self.bindings = bindings
         self.expected_account_id = positive_id(expected_account_id, "expected_account_id")
         self.prepare_trade, self.place_trade, self.lookup_order = prepare_trade, place_trade, lookup_order
         self.get_profile = get_profile
+        self.before_place = before_place
         self.clock = clock
         self._tokens = {}
         self._preview_identity = None
@@ -350,14 +353,22 @@ class EtoroConnectorAdapter:
         # The identity read may have consumed the remaining source/approval TTL.
         now = self.clock()
         self.validate_binding(command, intent, now)
-        self.bindings.claim(command.command_id, now)
+        deadline = self.bindings.claim(command.command_id, now)
         token = self._tokens.pop(str(command.command_id))
+        # The durable SQLite claim itself may have waited on a lock or disk.
+        # This local callback time says nothing about remote receipt or fill.
+        if self.before_place is not None:
+            self.before_place(deadline)
+        handoff = _aware_utc(self.clock(), "handoff")
+        if not now <= handoff < deadline:
+            raise ConnectorEvidenceError("dispatch_authorization_expired_after_claim_lookup_only")
         try:
             response = response_object(self.place_trade({"token": token}))
         except Exception:
-            self.bindings.append(command.command_id, {"outcome": "unknown", "reason": "placement_response_unavailable"})
+            self.bindings.append(command.command_id, {"outcome": "unknown", "reason": "placement_response_unavailable",
+                "local_handoff_at": handoff})
             raise ConnectorEvidenceError("placement_response_unavailable_lookup_only") from None
-        self.bindings.append(command.command_id, {"placement_response": response})
+        self.bindings.append(command.command_id, {"placement_response": response, "local_handoff_at": handoff})
         order_id, reference = self._placement_handles(response)
         outcome = response.get("outcome")
         ambiguous = (outcome not in {"executed", "partiallyFilled", "pending", "rejected", "cancelled", "expired"}

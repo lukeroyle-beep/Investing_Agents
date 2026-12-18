@@ -134,6 +134,11 @@ receipt and final hook clocks are retained separately from broker execution
 time. The hook is not broker receipt. V2 rate UTC semantics are documented, but
 freshness is checked on each use; no feed is permanently trusted as fresh.
 
+The second usage read precedes the shorter evidence windows. Before the
+transport hook, a distinct v2 rate receipt is required, including its own
+request ID, original bytes, instrument, flags, currency consistency and clocks.
+The original deadlines also remain in force. See [latency diagnostics](demo_execution_latency.md).
+
 Independent lookup and whole-account captures verify execution identity,
 principal, units, price, costs, unchanged prior positions and cash movement.
 Terminal partial statuses 9/10 may reconcile actual fills with no automatic

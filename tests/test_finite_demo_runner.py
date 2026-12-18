@@ -268,12 +268,14 @@ def test_worker_recovers_committed_fill_without_credentials_or_network(tmp_path,
     assert len(result["submissions"]) == 1
 
 
-@pytest.mark.parametrize("acknowledge_buffer", [False, True])
-def test_real_worker_completes_two_synthetic_instruments_and_journals(tmp_path, monkeypatch, acknowledge_buffer):
+@pytest.mark.parametrize("acknowledge_buffer,lost_reply", [(False, False), (True, False), (False, True)])
+def test_real_worker_completes_two_synthetic_instruments_and_journals(
+        tmp_path, monkeypatch, acknowledge_buffer, lost_reply, capsys):
     from brokers.etoro.autonomous_api import DirectDemoClient
     from brokers.etoro.batch_reads import DirectBatchReads
     from execution.usage_reserve import UsageAdmission, UsageWindow
     from tests.test_autonomous_api import KEYS, full_lookup, raw
+    from tests.test_batch_api import final_rate
     from tests.test_batch_assessment import batch_inputs
     from tests.test_batch_reads import MarketTransport
     from tests.test_finite_demo_operator import workflow, account_with_fills
@@ -283,6 +285,7 @@ def test_real_worker_completes_two_synthetic_instruments_and_journals(tmp_path, 
     _runner_artifacts(f, tmp_path)
     fills = []
     posts = []
+    usage_requests = []
 
     class Transport:
         def send(self, request):
@@ -299,6 +302,8 @@ def test_real_worker_completes_two_synthetic_instruments_and_journals(tmp_path, 
                 self.lookup["positionExecutions"][0]["openingData"].update(orderId=order_id,
                     executionTime=f.clock[0].isoformat())
                 f.clock[0] += timedelta(seconds=1)
+                if lost_reply:
+                    raise TimeoutError("synthetic response lost")
                 return raw({"orderId": order_id, "referenceId": request.headers["x-request-id"]})
             if request.url.endswith("/api/v1/me"):
                 return raw({"demoCid": 123, "realCid": 987,
@@ -333,9 +338,7 @@ def test_real_worker_completes_two_synthetic_instruments_and_journals(tmp_path, 
                 return args["eligibility_receipt"]
             if path == "/api/v2/market-data/rates":
                 instrument_id = int(kwargs["query"]["instrumentIds"])
-                body = ("{\"results\":[{\"instrumentId\":%d,\"quoteType\":\"realtime\","
-                        "\"bid\":\"100\",\"ask\":\"100\"}]}" % instrument_id)
-                return {"result": {"body": body}}
+                return final_rate(tmp_path, f.clock[0], instrument_id)
             if path == "/api/v1/me":
                 if len(posts) > self.post_count:
                     # Account fixture represents a bounded six-second capture.
@@ -361,9 +364,16 @@ def test_real_worker_completes_two_synthetic_instruments_and_journals(tmp_path, 
 
     class Usage:
         def __init__(self, root):
-            pass
+            self.calls = 0
         def usage(self):
-            return UsageAdmission(f.clock[0], (UsageWindow("synthetic", Decimal(90), True),),
+            observed = f.clock[0]
+            self.calls += 1
+            usage_requests.append(self.calls)
+            if self.calls == 2:
+                # Combined with the six-second account capture, this wait
+                # would exceed the 15-second account limit if requested later.
+                f.clock[0] += timedelta(seconds=12)
+            return UsageAdmission(observed, (UsageWindow("synthetic", Decimal(90), True),),
                 ("synthetic",), "synthetic quota", "a" * 64)
 
     monkeypatch.setattr(runner, "now", lambda: f.clock[0])
@@ -377,6 +387,9 @@ def test_real_worker_completes_two_synthetic_instruments_and_journals(tmp_path, 
             instrument_id=spec["instrument_id"], amount=Decimal(10)))
         assert not result["unresolved"]
     assert len(posts) == 2
+    assert usage_requests == [1, 2, 1, 2]
+    events = [json.loads(line)["event"] for line in capsys.readouterr().out.splitlines()]
+    assert events == (["cycle_complete"] if lost_reply else ["submitted_once", "cycle_complete"]) * 2
     assert result["position_count"] == 2
     assert len(result["submissions"]) == 2
     assert all(row["journal_complete"] for row in result["submissions"])

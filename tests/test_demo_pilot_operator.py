@@ -3,6 +3,7 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ import pytest
 from agents.fill_agent.pilot_ledger import PilotLedger, PilotLedgerError
 from brokers.etoro.connector import ConnectorBindingStore, ConnectorEvidenceError, EtoroConnectorAdapter
 from brokers.etoro.pilot_account import build_pilot_account
+from brokers.etoro.mcp_rates import V1_RATES
 from execution.coordinator import ExecutionConfig, ExecutionCoordinator
 from execution.domain import CommandState, Environment, OrderIntent, payload_hash
 from execution.instruments import BrokerInstrumentMapping, Instrument, InstrumentRegistry
@@ -166,14 +168,33 @@ def approve(f):
         human_confirmed=True, now=f.host.now)
 
 
-def submit(f, *, account=None, quote=None, remaining=D(50)):
+def rate_receipt(quote, received):
+    stamp = quote.observed_at.isoformat().replace("+00:00", "Z")
+    rates = {"rates":[{"instrumentID":1001, "priceRateID":721, "date":stamp,
+                        "ask":str(quote.ask), "bid":str(quote.bid)}]}
+    envelope = {"statusCode":200, "bodyTruncated":False, "isSuccess":True, "body":json.dumps(rates)}
+    return {"tool":"etoro_execute_read", "arguments":{"path":V1_RATES, "query":{"instrumentIds":"1001"}},
+            "request_started_at":received.isoformat(), "response_received_at":received.isoformat(),
+            "result":{"content":[{"type":"text", "text":json.dumps(envelope)}]}}, payload_hash(rates)
+
+
+def submit(f, *, account=None, quote=None, remaining=D(50), received=None, mutate=None):
     now = f.host.now
-    quote = quote or replace(f.quote, observed_at=now)
+    received = received or now
+    quote = quote or replace(f.quote, observed_at=received)
     account = account or account_at(now)
+    receipt, quote_id = rate_receipt(quote, received)
+    quote = replace(quote, quote_id=quote_id)
+    market_state = {"instrument_id":1001, "quote_type":None, "quote_id":quote_id,
+        "received_at":received.isoformat(), "quote_received_at":received.isoformat(),
+        "quote_source_at":quote.observed_at.isoformat().replace("+00:00", "Z"),
+        "rate_path":V1_RATES, "rate_time_basis":"getMarketDataInstrumentsRates.date_explicit_UTC",
+        "rate_receipt":receipt, "isCurrentlyTradable":True, "isExchangeOpen":True,
+        "isActiveInPlatform":True, "isBuyEnabled":True, "isDelisted":False}
+    if mutate:
+        mutate(market_state)
     return f.op.submit(f.command.command_id, adapter=f.adapter, account=account, quote=quote,
-        market_state={"instrument_id": 1001, "quote_type": "realtime", "quote_id": quote.quote_id,
-            "received_at": now.isoformat(), "isCurrentlyTradable": True,
-            "isExchangeOpen": True, "isActiveInPlatform": True, "isBuyEnabled": True, "isDelisted": False},
+        market_state=market_state,
         kill_switch=KillSwitchStatus(False, True, Environment.DEMO, 1, "synthetic", now),
         governance=GovernanceWritePolicy("demo_manual", True, True, True), now=now,
         usage=UsageAdmission(now, (UsageWindow("weekly", remaining, primary=True),),
@@ -548,6 +569,7 @@ def test_json_bridge_initializes_real_local_runtime_and_holds_exact_approval(tmp
     monkeypatch.setattr(bridge, "NOW", lambda: fake.now)
     monkeypatch.setattr(bridge, "INSTRUMENT", 1001)
     monkeypatch.setattr(bridge, "SYMBOL", "AAPL")
+    monkeypatch.setattr(bridge, "MANUAL_HOLDINGS", ())
     monkeypatch.setattr(bridge, "CLASSIFICATIONS", ((1001, "AAPL", "Apple", "technology", "equity"),
         (1002, "MSFT", "Microsoft", "technology", "equity")))
     monkeypatch.setattr(bridge, "emit", emitted.append)
@@ -572,6 +594,8 @@ def test_json_bridge_initializes_real_local_runtime_and_holds_exact_approval(tmp
         assert not emitted and fake.calls["place"] == 0
         assert not PilotLedger(runtime / "pilot.sqlite3", expected_account_id="123").snapshot()["submissions"]
         return
+    assert calls.index("account") < calls.index("market") < calls.index("etoro_prepare_trade")
+    assert calls.count("etoro_prepare_trade") == 1 and calls[-1] == "market"
     assert len(emitted) == 1 and emitted[0]["status"] == "AWAITING EXACT-ORDER APPROVAL"
     assert emitted[0]["confirmation"]["amount"] == "10"
     assert emitted[0]["limits"]["order"] == 100
@@ -650,7 +674,8 @@ def test_bridge_market_freshness_uses_bounded_request_start(tmp_path, monkeypatc
                     "isCurrentlyTradable": True, "isExchangeOpen": True, "isActiveInPlatform": True,
                     "isBuyEnabled": True, "isDelisted": False}]}}
         assert path == "/api/v2/market-data/rates"
-        return {"result": {"results": [{"instrumentId": 1001, "quoteType": "realtime",
+        return {"request_started_at":NOW.isoformat(), "response_received_at":NOW.isoformat(),
+            "result": {"results": [{"instrumentId": 1001, "quoteType": "realtime",
             "bid": "100", "ask": "100", "date": NOW.replace(tzinfo=None).isoformat()}]}}
     host.read = read
     instrument = Instrument.create(canonical_symbol="AAPL", exchange="NASDAQ", asset_type="equity",
@@ -679,6 +704,7 @@ def test_bridge_recursively_redacts_tokens_without_rounding_raw_json_money(tmp_p
     monkeypatch.setattr(bridge, "emit", lambda _: None)
     host = bridge.Host(tmp_path)
     arguments = {"token": "SYNTHETIC-ARGUMENT-TOKEN"} if tool == "etoro_place_trade" else {"account": "demo"}
+    host.dispatch_deadline = NOW + timedelta(seconds=1)
     returned = host.call(tool, arguments)
     saved = next(host.directory.glob("*.json")).read_text()
     assert "SYNTHETIC-INNER-TOKEN" not in saved and "SYNTHETIC-OUTER-TOKEN" not in saved
@@ -725,6 +751,7 @@ def test_bridge_recovery_looks_up_before_account_capture_and_keeps_nonfilled_hol
     monkeypatch.setattr(bridge, "NOW", lambda: f.host.now)
     monkeypatch.setattr(bridge, "INSTRUMENT", 1001)
     monkeypatch.setattr(bridge, "SYMBOL", "AAPL")
+    monkeypatch.setattr(bridge, "MANUAL_HOLDINGS", ())
     monkeypatch.setattr(bridge, "CLASSIFICATIONS", ((1001, "AAPL", "Apple", "technology", "equity"),
         (1002, "MSFT", "Microsoft", "technology", "equity")))
     monkeypatch.setattr(bridge, "uuid5", lambda namespace, name: f.intent.internal_instrument_id)

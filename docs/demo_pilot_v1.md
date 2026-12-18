@@ -116,6 +116,14 @@ hash while recursively redacting those tokens, including nested JSON bodies.
 
 ## Manual host bridge
 
+See [latency diagnostics and handoff](demo_execution_latency.md) for the
+read-only rehearsal and the manual v1 price contract. The UTC normalization
+for offset-free getRates timestamps above applies only to v2. The manual
+bridge requires explicit UTC on v1 and checks the broker preview separately.
+The dispatch window is stricter than the ordinary 30-second account capture
+lifetime. Account and session evidence expire at 15 seconds, the quote at
+30 seconds from source or five seconds from receipt, whichever comes first.
+
 Run `scripts/run_demo_pilot.py` in an echo-disabled JSON-lines session with
 `--runtime PRIVATE_PATH --identity-receipt PINNED_PROFILE_RECEIPT`. The first ever
 initialization additionally requires `--initialize` and a new control directory.
@@ -130,7 +138,7 @@ Only Luke's explicit approval of those terms permits the exact
 `approve_confirmation_hash` input. Expiry requires a fresh preview and approval.
 No elapsed-time, generic project or old-preview approval is accepted.
 
-After approval, the bridge refreshes usage, market and account evidence and
+After approval, the bridge refreshes usage, account and market evidence and
 revalidates all gates. By default, every available usage window must retain at least 25%:
 the 20% work floor plus five percentage points for recovery. An unavailable
 primary window is unknown, not omitted. The persistent pilot kill switch is

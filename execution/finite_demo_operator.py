@@ -18,7 +18,7 @@ from brokers.etoro.connector import instant, number
 from execution.autonomous_pilot import AutonomousPilotOperator
 from execution.batch_assessment import BatchOrderAssessment, validated_instrument_spec
 from execution.domain import (Approval, CommandState, Environment, RiskCheck, RiskDecision,
-                              RiskOutcome, canonical_json, immutable_pairs, payload_hash)
+                              RiskOutcome, _aware_utc, canonical_json, immutable_pairs, payload_hash)
 from execution.finite_demo_mandate import FiniteDemoMandate, FiniteOrderCandidate, POLICY
 from execution.operator import OperatorEvidenceError
 from execution.pilot_policy import multiply, preview_costs
@@ -222,11 +222,17 @@ class FiniteDemoOperator(AutonomousPilotOperator):
         # The adapter reads the ask once more inside the five-second handoff,
         # immediately before the POST, and applies this same band.
         adapter.reapproval_price_band = self.limits.reapproval_price_band
-        self.ledger.reserve_under_mandate(mandate, candidate, account, now)
+        # Durable preparation can consume the remaining handoff window.
+        # Do not consume a finite attempt on an already expired approval.
+        claim_at = _aware_utc(adapter.clock(), "claim_at")
+        if not now <= claim_at < deadline:
+            raise SubmissionBlockedError("finite_evidence_expired_or_clock_reversed_before_claim")
+        self.ledger.reserve_under_mandate(mandate, candidate, account, claim_at)
         self.journal.record_dispatch(command_id)
         pending = self.coordinator.store.authorize_submission(command, intent, decision, approval,
-            authorized_at=now, valid_until=deadline)
-        result = self.coordinator.submit_pending_command(command=pending, intent=intent, adapter=adapter, now=now)
+            authorized_at=claim_at, valid_until=deadline)
+        result = self.coordinator.submit_pending_command(command=pending, intent=intent, adapter=adapter,
+            now=claim_at)
         self.ledger.record_outcome(str(command_id), {"state": str(result.state),
             "order_id": result.broker_order_id, "reference_id": result.broker_reference_id})
         self.journal.record_outcome(command_id)

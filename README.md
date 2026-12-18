@@ -55,6 +55,10 @@ saved eToro daily prices for the optional six-stock pilot and both benchmarks.
 Its 599-observation replay passes functional checks, with source, calendar and
 corporate-action limits recorded explicitly. It grants no trading permission.
 
+[Diagnose Demo order latency](docs/demo_execution_latency.md) with a read-only
+MCP rehearsal and a batched quote-age comparison. The advisory pipeline,
+manual MCP pilot and finite Demo API worker have separate entry points.
+
 ## Core characteristics
 
 - Deterministic orchestration through `run_pipeline.py`
