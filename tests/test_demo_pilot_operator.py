@@ -569,7 +569,7 @@ def test_json_bridge_initializes_real_local_runtime_and_holds_exact_approval(tmp
     monkeypatch.setattr(bridge, "NOW", lambda: fake.now)
     monkeypatch.setattr(bridge, "INSTRUMENT", 1001)
     monkeypatch.setattr(bridge, "SYMBOL", "AAPL")
-    monkeypatch.setattr(bridge, "MANUAL_HOLDINGS", ())
+    monkeypatch.setattr(bridge, "MANUAL_CATALOG_EXTENSIONS", ())
     monkeypatch.setattr(bridge, "CLASSIFICATIONS", ((1001, "AAPL", "Apple", "technology", "equity"),
         (1002, "MSFT", "Microsoft", "technology", "equity")))
     monkeypatch.setattr(bridge, "emit", emitted.append)
@@ -751,7 +751,7 @@ def test_bridge_recovery_looks_up_before_account_capture_and_keeps_nonfilled_hol
     monkeypatch.setattr(bridge, "NOW", lambda: f.host.now)
     monkeypatch.setattr(bridge, "INSTRUMENT", 1001)
     monkeypatch.setattr(bridge, "SYMBOL", "AAPL")
-    monkeypatch.setattr(bridge, "MANUAL_HOLDINGS", ())
+    monkeypatch.setattr(bridge, "MANUAL_CATALOG_EXTENSIONS", ())
     monkeypatch.setattr(bridge, "CLASSIFICATIONS", ((1001, "AAPL", "Apple", "technology", "equity"),
         (1002, "MSFT", "Microsoft", "technology", "equity")))
     monkeypatch.setattr(bridge, "uuid5", lambda namespace, name: f.intent.internal_instrument_id)

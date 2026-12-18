@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from scripts.run_demo_pilot import CLASSIFICATIONS, MANUAL_HOLDINGS, V1_RATES, V2_RATES
+from scripts.run_demo_pilot import CLASSIFICATIONS, MANUAL_CATALOG_EXTENSIONS, V1_RATES, V2_RATES
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = r"""
@@ -82,7 +82,7 @@ PNL = "/api/v1/trading/info/demo/pnl"
 SEARCH = "/api/v1/market-data/search"
 ELIGIBILITY = "/api/v2/trading/info/demo/eligibility"
 METADATA = "/api/v2/market-data/instruments"
-IDS = ",".join(str(row[0]) for row in CLASSIFICATIONS + MANUAL_HOLDINGS)
+IDS = ",".join(str(row[0]) for row in CLASSIFICATIONS + MANUAL_CATALOG_EXTENSIONS)
 QUERY = dict(instrumentId="1142", pageNumber="1", pageSize="100", fields=(
     "internalSymbolFull,isCurrentlyTradable,isExchangeOpen,isActiveInPlatform,isBuyEnabled,isDelisted"))
 

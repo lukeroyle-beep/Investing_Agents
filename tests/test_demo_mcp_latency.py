@@ -133,7 +133,7 @@ def test_manual_jsonl_from_screening_through_lookup(tmp_path, monkeypatch, mode)
     monkeypatch.setattr(pilot, "SYMBOL", "AAPL")
     monkeypatch.setattr(pilot, "CLASSIFICATIONS", (
         (1001, "AAPL", "Apple", "technology", "equity"), (1002, "MSFT", "Microsoft", "technology", "equity")))
-    monkeypatch.setattr(pilot, "MANUAL_HOLDINGS", ())
+    monkeypatch.setattr(pilot, "MANUAL_CATALOG_EXTENSIONS", ())
     events, calls = [], []
     switch = KillSwitch(state_path=runtime/"kill-switch.json", audit_path=runtime/"kill-switch.jsonl")
     def emit(event):

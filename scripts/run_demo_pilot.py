@@ -59,8 +59,8 @@ CLASSIFICATIONS = (
 )
 
 
-# Holdings coverage for the manual workflow only. No new order candidate.
-MANUAL_HOLDINGS = ((2039, "HSBA.L", "HSBC Holdings", "financials", "equity"),)
+# Classification metadata only. The order candidate stays fixed.
+MANUAL_CATALOG_EXTENSIONS = ((2039, "HSBA.L", "HSBC Holdings", "financials", "equity"),)
 
 
 @contextmanager
@@ -270,7 +270,7 @@ def pilot_usage(host, args):
 
 
 def manual_catalog(host):
-    classifications = CLASSIFICATIONS + MANUAL_HOLDINGS
+    classifications = CLASSIFICATIONS + MANUAL_CATALOG_EXTENSIONS
     metadata = host.read("/api/v2/market-data/instruments", query={
         "instrumentsIds":",".join(str(x[0]) for x in classifications)})
     return PilotCatalog(tuple(PilotClassification(*x, "reviewed-demo-pilot-v1-classifications")
