@@ -1,0 +1,181 @@
+--- a/brokers/etoro/batch_api.py
++++ b/brokers/etoro/batch_api.py
+@@ -14,6 +14,7 @@
+ import hashlib
+ import json
+ from decimal import Decimal, localcontext
++from pathlib import Path
+ from uuid import UUID, uuid4
+ 
+ from brokers.base import BrokerExecution, BrokerReconciliationResult
+@@ -25,7 +26,7 @@
+ from brokers.etoro.batch_reads import (
+     RATE_PATH, V1_RATES, _projection, checked_rate_path, decode_market_state, validate_market_evidence,
+ )
+-from brokers.etoro.connector import economic_decimal, instant, number, positive_id, reference_id
++from brokers.etoro.connector import economic_decimal, instant, number, positive_id, reference_id, _sanitized
+ from brokers.etoro.finite_amount import verify_finite_amount
+ from brokers.etoro.pilot_reads import _json
+ from brokers.etoro.schemas import EtoroSchemaError, _pnl_timestamp, exact_datetime_epoch_seconds
+@@ -119,7 +120,29 @@
+     return sent
+ 
+ 
+-def verified_trial_result(*, proof, claim, acknowledgement, pre, post, now):
++def _submission_wire(proof, receipt_dir):
++    """Rehydrate a private original solely for in-memory exact wire verification."""
++    packet = proof["submission"]
++    if "body" in packet:
++        # Historical, non-sensitive proofs remain self-contained.
++        if _sanitized(_json(packet["body"])) != _json(packet["body"]):
++            raise DirectDemoError("finite_amount_sensitive_submission_in_proof")
++        return packet
++    if set(packet) != {"request", "response", "private_body"} or packet["private_body"] is not True or receipt_dir is None:
++        raise DirectDemoError("finite_amount_private_receipt_required")
++    root = Path(receipt_dir)
++    reference = str(UUID(packet["request"]["request_id"]))
++    path = root / ("submit-" + reference + ".response.bin")
++    if root.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
++        raise DirectDemoError("finite_amount_private_receipt_required")
++    try:
++        body = path.read_bytes().decode("utf-8")
++    except (OSError, UnicodeError):
++        raise DirectDemoError("finite_amount_private_receipt_required") from None
++    return {"request": packet["request"], "response": packet["response"], "body": body}
++
++
++def verified_trial_result(*, proof, claim, acknowledgement, pre, post, now, receipt_dir=None):
+     """Replay original packets at the original observation time in every accounting layer."""
+     from execution.demo_trial import scope
+     try:
+@@ -137,7 +160,7 @@
+                 or proof["command_id"] != claim["command_id"] or proof["intent_hash"] != claim["intent_hash"]
+                 or proof["mandate_hash"] != claim["mandate_hash"] or proof["payload_hash"] != payload_hash(payload)):
+             raise DirectDemoError("finite_amount_claim_binding_mismatch")
+-        ack, sent_id, start, end = _wire(proof["submission"], query={}, payload=payload)
++        ack, sent_id, start, end = _wire(_submission_wire(proof, receipt_dir), query={}, payload=payload)
+         first, by_order, start1, end1 = _wire(proof["by_order"], query={"orderId": oid})
+         second, confirmation, start2, end2 = _wire(proof["confirmation"], query={"orderId": oid})
+         sent = _verify_trial_hook(proof, instrument_id, spec)
+@@ -357,9 +380,26 @@
+             "instrument": bound["evidence"]["instrument"], "submission": _receipt(self.client, reference, submit=True),
+             "by_order": _receipt(self.client, by_order), "confirmation": _receipt(self.client, confirmation)}
+         for actual, key in ((submissions[0], "submission"), (first, "by_order"), (second, "confirmation")):
+-            if payload_hash(actual) != payload_hash(_json(proof[key]["body"])):
++            retained = _json(proof[key]["body"])
++            # The binding store deliberately removes credential-like fields from
++            # the submission acknowledgement. Compare that same projection only
++            # for the stored acknowledgement; keep both fresh lookups exact.
++            # verified_trial_result still checks the original wire packet hashes,
++            # distinct lookup IDs, order/reference, identity and full economics.
++            if key == "submission":
++                retained = _sanitized(retained)
++            if payload_hash(actual) != payload_hash(retained):
+                 raise DirectDemoError("finite_amount_retained_response_mismatch")
++        submission = proof["submission"]
++        original = _json(submission["body"])
++        if _sanitized(original) != original:
++            # Never copy the opaque acknowledgement secret into the accounting
++            # ledger or execution journal. The private original remains bound
++            # by its full byte count and SHA-256 in the wire metadata.
++            proof["submission"] = {"request": submission["request"], "response": submission["response"],
++                                   "private_body": True}
+         result = verified_trial_result(proof=proof, claim=claim, pre=pre, post=post, now=self.clock(),
++            receipt_dir=self.client.receipt_dir,
+             acknowledgement={"state": "acknowledged", "order_id": oid, "reference_id": reference})
+         hashes = {e.broker_execution_id: payload_hash(e) for e in result.executions}
+         fingerprint = payload_hash({"status_id": 3, "executions": hashes, "order_id": oid,
+--- a/agents/fill_agent/pilot_ledger.py
++++ b/agents/fill_agent/pilot_ledger.py
+@@ -778,7 +778,8 @@
+                     "SELECT payload,digest FROM events WHERE kind='outcome' AND command_id=?", (command_id,))])
+                 trial_proof = _clean(finite_amount)
+                 verified = verified_trial_result(proof=trial_proof, claim=claim, acknowledgement=ack,
+-                    pre=pre_account, post=post_account, now=moment)
++                    pre=pre_account, post=post_account, now=moment,
++                    receipt_dir=self.path.resolve().parent / "direct-api-receipts")
+                 if _clean(verified) != terminal or _clean(verified.executions[0]) != values[0]:
+                     raise PilotLedgerError("finite_amount_terminal_mismatch")
+             # Supervised manual recovery has a separate placement contract.
+--- a/agents/journal_agent/execution_journal.py
++++ b/agents/journal_agent/execution_journal.py
+@@ -450,7 +450,8 @@
+                 recorded_claim, observations = self._economic(command_id)
+                 ack = trial_acknowledgement([row["response"] for _, row in observations])
+                 verified = verified_trial_result(proof=direct, claim=claim, acknowledgement=ack,
+-                    pre=pre_account, post=post_account, now=datetime.fromisoformat(reconciliation["observed_at"]))
++                    pre=pre_account, post=post_account, now=datetime.fromisoformat(reconciliation["observed_at"]),
++                    receipt_dir=self.ledger.path.resolve().parent / "direct-api-receipts")
+                 unused = _difference(Decimal(claim["amount"]), principal)
+                 released = _difference(_exact_sum((unused, Decimal(claim["expected_costs"]))), costs)
+                 if (no_fill or partial or intent.strategy_id != STRATEGY_VERSION
+--- a/tests/test_finite_demo_operator.py
++++ b/tests/test_finite_demo_operator.py
+@@ -120,7 +120,7 @@
+     switch.reset(operator_id="synthetic", reason="test mandate", acknowledgement=RESET_ACKNOWLEDGEMENT, now=NOW)
+     clock = [NOW]
+     transport = MultiTransport(clock)
+-    client = DirectDemoClient(credentials=KEYS, receipt_dir=tmp_path / "wire", transport=transport, clock=lambda: clock[0])
++    client = DirectDemoClient(credentials=KEYS, receipt_dir=tmp_path / "direct-api-receipts", transport=transport, clock=lambda: clock[0])
+     bindings = DirectBindingStore(tmp_path / "direct.sqlite3")
+     adapter = BatchDemoAdapter(expected_account_id="123", client=client, bindings=bindings,
+         clock=lambda: clock[0], pre_send_guard=lambda: None,
+--- a/tests/test_trial_amount.py
++++ b/tests/test_trial_amount.py
+@@ -178,3 +178,56 @@
+     assert not state["unresolved"] and f.journal.ensure_ready()
+     assert len(f.transport.calls) == count and len(f.transport.posts) == 1
+     assert learn(f)[0][0]["command_id"] == str(p.command.command_id)
++
++def test_broker_acknowledgement_token_privacy_regression(experiment, monkeypatch):
++    """Only synthetic responses; reproduce the broker's extra opaque token field."""
++    from tests.test_autonomous_api import raw
++    f = experiment
++    send = f.transport.send
++    def with_token(request):
++        if request.method == "POST":
++            f.transport.calls.append(request)
++            return raw({"orderId": 42, "referenceId": request.headers["x-request-id"],
++                        "token": "synthetic-not-a-real-credential"})
++        return send(request)
++    monkeypatch.setattr(f.transport, "send", with_token)
++    p = sent(f)
++    state = settle(p)
++    assert not state["unresolved"] and len(f.transport.posts) == 1
++    cid = str(p.command.command_id)
++    assert f.journal.ensure_ready()
++    proof = f.ledger.reconciliation_receipt(cid)["reconciliation"]["finite_amount"]
++    assert proof["submission"]["private_body"] is True and "body" not in proof["submission"]
++    assert "synthetic-not-a-real-credential" not in canonical_json(f.ledger.reconciliation_receipt(cid))
++    assert "synthetic-not-a-real-credential" not in canonical_json(f.journal.terminal(cid))
++    body = f.client.receipt_dir / ("submit-" + str(p.command.logical_request_id) + ".response.bin")
++    before = body.read_bytes()
++    body.unlink()
++    with pytest.raises(ExecutionJournalError):
++        f.journal.ensure_ready()
++    body.write_bytes(before)
++    assert f.journal.ensure_ready()
++    assert len(f.transport.posts) == 1
++
++@pytest.mark.parametrize("damage", ["changed_body", "missing_body"])
++def test_private_acknowledgement_receipt_fails_closed(experiment, monkeypatch, damage):
++    from tests.test_autonomous_api import raw
++    f = experiment
++    send = f.transport.send
++    def with_token(request):
++        if request.method == "POST":
++            f.transport.calls.append(request)
++            return raw({"orderId": 42, "referenceId": request.headers["x-request-id"],
++                        "token": "synthetic-test-only"})
++        return send(request)
++    monkeypatch.setattr(f.transport, "send", with_token)
++    p = sent(f)
++    body = f.client.receipt_dir / ("submit-" + str(p.command.logical_request_id) + ".response.bin")
++    if damage == "changed_body":
++        body.write_bytes(body.read_bytes().replace(b"synthetic-test-only", b"synthetic-test-fake"))
++    else:
++        body.unlink()
++    with pytest.raises(ValueError):
++        settle(p)
++    assert f.ledger.snapshot()["unresolved"]
++    assert not f.journal.terminal(str(p.command.command_id)) and len(f.transport.posts) == 1
